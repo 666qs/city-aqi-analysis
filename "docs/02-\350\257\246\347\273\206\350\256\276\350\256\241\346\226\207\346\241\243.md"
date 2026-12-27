@@ -1,0 +1,178 @@
+# 详细设计文档
+
+> 与《总体设计文档》配套：总体设计回答"为什么这样分层"，详细设计回答"每一层到底怎么实现"。
+
+## 1 模块划分与职责
+
+| 模块 | 文件 | 对外接口 | 职责 | 不负责 |
+| --- | --- | --- | --- | --- |
+| 配置 | `config.py` | 常量、`RFParams`、`RunConfig` | 路径、城市、字段映射、物理边界、超参数 | 任何计算 |
+| 采集 | `ingest.py` | `fetch_city()`、`load_all()`、`save_raw()` | HTTP 调用、缓存、重试、并发表 | 数据清洗 |
+| 清洗 | `clean.py` | `clean()`、`add_aqi()`、`iaqi()`、`aqi_level()`、`daily_summary()` | 类型规范、去重、异常值、插补、AQI | 特征构造 |
+| 特征 | `features.py` | `build_dataset()`、`describe_features()` | 时间/滞后/滚动/差分/气象/城市特征 | 切分与建模 |
+| 建模 | `train.py` | `run()`、`time_split()`、`train_random_forest()` | 切分、基线、随机森林、CV、落盘 | 画图 |
+| 评估 | `evaluate.py` | `regression_metrics()`、`per_city_metrics()` | 统一指标口径 | 训练 |
+| 可视化 | `visualize.py` | `render_all()` | 7 张图 | 统计计算 |
+| 报告 | `report.py` | `build_html()`、`save_metrics_json()` | 单文件 HTML | 生成图表 |
+| 入口 | `cli.py` | `main()` | 参数解析、阶段编排、耗时日志 | 业务逻辑 |
+
+**依赖方向**：`cli → train → evaluate`、`cli → clean → config`、`cli → features → config`。
+`evaluate` 不依赖 `train`，`report` 不依赖 `train`（只吃 dict 与 DataFrame），保证报告层可以用
+假数据单测。
+
+## 2 数据字典
+
+原始长表（`data/raw/raw_hourly.csv`，210,432 行）：
+
+| 列 | 类型 | 单位 | 来源 | 说明 |
+| --- | --- | --- | --- | --- |
+| city | str | — | 常量 | 8 个城市名 |
+| time | datetime64[us] | 东八区 | `hourly.time` | 逐小时，左闭右闭 |
+| pm25 | float | μg/m³ | `pm2_5` | 建模目标 |
+| pm10 | float | μg/m³ | `pm10` | 颗粒物粗直径 |
+| co | float | μg/m³ | `carbon_monoxide` | 计算 IAQI 时 ÷1000 转 mg/m³ |
+| no2 | float | μg/m³ | `nitrogen_dioxide` | 交通源指示物 |
+| so2 | float | μg/m³ | `sulphur_dioxide` | 燃煤指示物 |
+| o3 | float | μg/m³ | `ozone` | 光化学反应产物，与 PM2.5 常负相关 |
+| temp | float | ℃ | `temperature_2m` | 2 米气温 |
+| rh | float | % | `relative_humidity_2m` | 相对湿度 |
+| wind_speed | float | m/s | `wind_speed_10m` | 10 米风速 |
+| wind_dir | float | 度 | `wind_direction_10m` | 0—359，需转正余弦 |
+| precip | float | mm | `precipitation` | 降水（湿沉降） |
+| pressure | float | hPa | `surface_pressure` | 地面气压 |
+
+清洗后新增列：`aqi`（0—500，float）、`aqi_level`（6 级中文）、`primary_pollutant`（IAQI 最大项）。
+
+## 3 处理流程
+
+```
+命令行参数
+   │
+   ├─ ingest.load_all(workers=6)          # 6 线程并发，单城市缓存命中即跳过
+   │     └─ data/raw/{城市}_air.json / {城市}_weather.json
+   │
+   ├─ ingest.save_raw()                   # 拼接长表 -> data/raw/raw_hourly.csv
+   │
+   ├─ clean.clean()
+   │     1) 类型规范：time -> datetime，数值列 -> float
+   │     2) 去重：drop_duplicates(city, time)
+   │     3) 裁剪：超物理区间置 NaN（不截断，避免制造假峰值）
+   │     4) 重采样补缺口：每城市 reindex 到完整小时轴，≤3 小时缺口 time 插值
+   │     5) 丢弃：pm25 或 temp 仍缺失的行
+   │     6) AQI：6 项 IAQI 取最大
+   │     └─ data/processed/hourly_clean.csv + results/quality_report.json
+   │
+   ├─ features.build_dataset(horizon=1)
+   │     └─ 109 维特征矩阵 X、目标 y、元信息 meta(city, time)
+   │
+   ├─ train.run()  -> results/metrics.json / *.csv / models/rf_pm25.joblib
+   ├─ visualize.render_all() -> results/figures/fig1..fig7
+   └─ report.build_html()    -> results/report.html
+```
+
+## 4 关键算法
+
+### 4.1 IAQI 分段线性（HJ 633-2012）
+
+对污染物 p，浓度 C 落在第 i 段 [BP_lo, BP_hi] 内时：
+
+\[
+IAQI_p = \frac{IAQI_{hi} - IAQI_{lo}}{BP_{hi} - BP_{lo}} \times (C - BP_{lo}) + IAQI_{lo}
+\]
+
+实现上直接对分档表做 `numpy.interp`，并 `clip(upper=500)`。以 PM2.5 = 55 μg/m³ 为例：
+落在 [35, 75] → [50, 100]，得 IAQI = 50 + (55-35)/(75-35)×50 = 75。
+AQI = max(IAQI_pm25, IAQI_pm10, IAQI_no2, IAQI_so2, IAQI_co, IAQI_o3)。
+
+**口径声明**：国标 PM2.5/PM10 的 IAQI 基于 24 小时均值。本项目对小时浓度套用同一张表，
+用于"等级占比"这类分布统计；`daily_summary()` 另按日均浓度计算日 AQI，两种口径在报告中区分。
+
+### 4.2 防泄漏特征构造
+
+设第 t 行样本要预测 `y = pm25(t+1)`，则：
+
+- 滞后特征：`pm25_lag1 = pm25(t)`，`pm25_lag24 = pm25(t-23)`，共 6 档（1/2/3/6/12/24）× 9 个源列 = 54 列；
+- 滚动特征：先 `shift(1)` 再 `rolling(w)`，窗口为 t-1…t-w，均值/标准差各 3 档 × 3 个源列 = 18 列；
+- 差分特征：`diff1`、`diff3`，刻画趋势，3 个源列 × 2 = 6 列；
+- 时间特征：hour、month、dayofweek、is_weekend、dayofyear 与 3 组正余弦（日周期、年周期）共 9 列；
+- 气象派生：风向正余弦（避免 359° 与 1° 被当作相距最远）、静风标记，3 列；
+- 城市哑变量：8 列；
+- 当期观测：pm10、co、no2、so2、o3、temp、rh、wind_speed、wind_dir、precip、pressure 共 11 列。
+
+合计 54 + 18 + 6 + 9 + 3 + 8 + 11 = **109 维**（`pm25` 当期值只以 lag1 的形式出现，不直接入模）。
+`tests/test_features.py::test_rolling_uses_no_current_value` 通过"把当期值改成 1e6，
+断言该行滚动均值不变"来证明窗口不含当期值；`test_target_is_next_hour` 直接比对 y 与 t+1 时刻原值。
+
+### 4.3 时间序列切分
+
+`time_split()` 用 `time.quantile(1 - 0.2)` 取时间分位点，**同一天内的样本不会被拆到训练与测试两侧**
+（小时级数据自然满足）。训练集为分位点之前的全部样本，测试集为之后。断言见
+`tests/test_train.py::test_train_always_before_test`。
+
+### 4.4 随机森林与基线
+
+| 模型 | 配置 | 用途 |
+| --- | --- | --- |
+| 持续性 | `y_hat = pm25_lag1` | 检验"模型是否真的比"什么都不做"更好 |
+| 线性回归 | 同一套 109 维特征 | 检验非线性模型是否必要 |
+| 随机森林 | `n_estimators=150, min_samples_leaf=3, max_features="sqrt", random_state=42` | 主方案 |
+
+超参数取舍：先用默认值（100 树、叶子 1）跑出 R²，再逐一放大。树数 100→150 时 R² 提升 <0.002，
+而训练时间近似线性增长；`min_samples_leaf` 从 1 提到 3 后，测试集 R² 略降但训练/测试差距缩小，
+说明抑制了过拟合。`max_features="sqrt"` 是降维度的关键，把每次分裂的候选特征从 97 降到 9，
+在 21 万行数据上把单次训练时间压到分钟级以内。
+
+交叉验证用 `TimeSeriesSplit(n_splits=5)`，只在训练集内部做，测试集全程不参与调参。
+
+## 5 异常处理与边界
+
+| 场景 | 处理 | 代码位置 |
+| --- | --- | --- |
+| 接口 4xx/5xx、超时 | 重试 3 次，指数退避 1/2/4 秒，最终抛 `IngestError` 并带出请求 URL | `ingest._http_json` |
+| 离线模式缺缓存 | 抛 `IngestError`，提示缺失的具体文件路径 | `ingest.fetch_city` |
+| 响应缺 `hourly.time` | 抛 `IngestError`，不静默返回空表 | `ingest._to_frame` |
+| 浓度为 9999 等异常值 | 置 NaN → 短缺口插补；长缺口丢行 | `clean._clip_bounds` |
+| 城市首行滞后为空 | 保留 NaN，最终在 `build_dataset` 的 `valid` 掩码里被剔除 | `features.build_dataset` |
+| 目标尾部无标签 | `shift(-horizon)` 产生的 NaN 被同一掩码剔除 | 同上 |
+| 缺污染物列 | `add_aqi` 抛 `ValueError`，避免产出全 0 的 AQI | `clean.add_aqi` |
+| 端口被占用 | `serve` 直接抛 OSError，由用户换端口 | `cli.cmd_serve` |
+
+## 6 测试设计
+
+58 个用例，分 5 个文件，全部离线（用 `tests/conftest.py` 的合成数据夹具）：
+
+| 文件 | 覆盖点 | 关键用例 |
+| --- | --- | --- |
+| `test_ingest.py` | 解析、缓存命中、离线报错、多城市拼接 | 缓存命中时断言"不应发起网络请求" |
+| `test_clean.py` | IAQI 边界值、CO 单位换算、异常值、长缺口丢弃、AQI 列完整性 | PM2.5=55 → IAQI=75 |
+| `test_features.py` | 滞后正确性、城市边界、滚动窗口、防泄漏、目标对齐 | 改当期值不影响滚动均值 |
+| `test_train.py` | 时间切分、指标、三模型对比、可复现、特征重要性 | 训练集最大时间 ≤ 测试集最小时间 |
+| `test_report.py` | HTML 结构、base64 内嵌、指标数值渲染、可选表为空 | 无 per_city/importance 时不崩 |
+
+## 7 性能实测
+
+> 环境：i5-11260H（6 核 12 线程）/ 16 GB / Windows 11 / Python 3.13.16
+> 数据：8 城市 × 2023-01-01—2025-12-31 逐小时，210,432 行
+
+| 阶段 | 数据规模 | 耗时（实测） | 说明 |
+| --- | --- | --- | --- |
+| 采集（首次，6 线程并发） | 16 次 HTTP，约 14 MB JSON | 393 s（约 6.5 分钟） | 单次请求服务端生成需 50 s 上下，并发未能线性加速 |
+| 采集（缓存命中，`--offline`） | 读 16 个 JSON | 2.0 s | 复跑不再联网 |
+| 清洗 | 210,432 行 | 1.8 s | 含 8 城市逐城 reindex 与插值 |
+| 特征构造 | 210,432 行 → 109 列 | 1.2 s | 62 个滞后/滚动列用 `transform` 计算 |
+| 随机森林训练 + 5 折 CV + 三个模型评估 | 168,181 行 × 109 列 | 85 s | 150 棵树，`max_features=sqrt` |
+| 可视化 + 报告 | 7 张图 + 1 份 HTML | 1.8 s | base64 内嵌后 HTML 约 0.6 MB |
+| **全流程（缓存命中）** | — | **约 92 s** | 满足"10 分钟内复跑"的验收要求 |
+
+结论：单机 16 GB 内存可稳定复跑，无需分布式环境。首次采集的 6.5 分钟是数据服务端生成时间，
+与代码效率无关，因此把原始响应缓存进仓库工作区的 `data/raw`，把"可复现"与"首次联网"解耦。
+
+## 8 扩展点
+
+1. **换数据源**：`ingest.py` 的 `_to_frame` 只认"宽表 JSON + 列映射"，新增一个站点数据源只需
+   增加一个 fetch 函数并复用同一 `var_map`。
+2. **换模型**：`train.run()` 内部三个模型并列，新增 XGBoost/LightGBM 只需加一个 `_xxx()` 并
+   在 `results` 字典里加一行。
+3. **多步预测**：`build_dataset(horizon=h)` 已参数化，可做 6/12/24 小时预测并比较误差随 h 的衰减。
+4. **在线服务**：`cli serve` 已是轻量 HTTP 服务，若要做实时预测接口，可在此挂一个
+   `POST /predict`，复用 `models/rf_pm25.joblib`。
