@@ -1,0 +1,35 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# ---- 项目产物（可由 run-all 重新生成，不入库） ----
+data/raw/*.json
+data/raw/*.csv
+data/processed/*.csv
+results/*.png
+results/*.csv
+results/*.json
+results/report.html
+models/*.joblib
+
+# 但保留目录占位与说明
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!results/figures/.gitkeep
+
+# ---- 编辑器/系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
